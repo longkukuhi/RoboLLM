@@ -1,14 +1,10 @@
-# --------------------------------------------------------
-# Image as a Foreign Language: BEiT Pretraining for Vision and Vision-Language Tasks (https://arxiv.org/abs/2208.10442)
-# Github source: https://github.com/microsoft/unilm/tree/master/beit3
-# Copyright (c) 2023 Microsoft
-# Licensed under The MIT License [see LICENSE for details]
-# --------------------------------------------------------'
-
 import argparse
+import datetime
 import numpy as np
+import time
 import torch
 import torch.backends.cudnn as cudnn
+import json
 import os
 
 from pathlib import Path
@@ -16,15 +12,18 @@ from pathlib import Path
 from timm.data.mixup import Mixup
 from timm.models import create_model
 from timm.utils import ModelEma
+
+from armbench.defection_datasets import create_armbench_dataset
 from beit3_tools.optim_factory import create_optimizer, get_parameter_groups, \
     LayerDecayValueAssigner, get_is_head_flag_for_vit
 
-from beit3_tools.engine_for_finetuning import get_handler, evaluate_submission
-from beit3_tools.beit3_datasets import create_query_answer_dataset
+from armbench.engine import train_one_epoch, get_handler, defection_evalate
+import armbench.modeling
 from beit3_tools.utils import NativeScalerWithGradNormCount as NativeScaler
 from beit3_tools import utils
+import wandb
 import datasets
-import beit3_tools.modeling_finetune
+
 import warnings
 
 warnings.filterwarnings("ignore")
@@ -37,8 +36,7 @@ def get_args():
     parser.add_argument('--model', default='beit_base_patch16_224', type=str, metavar='MODEL',
                         help='Name of model to train')
     parser.add_argument('--task', type=str, required=True,
-                        choices=['nlvr2', 'vqav2', 'flickr30k', 'coco_retrieval', 'coco_captioning', 'nocaps',
-                                 'imagenet', 'atomic', 'atomic_submission'],
+                        choices=['defection1by1'],
                         help='Name of task to fine-tuning')
 
     parser.add_argument('--input_size', default=224, type=int,
@@ -205,23 +203,24 @@ def get_args():
     parser.add_argument('--enable_wandb', action='store_true', default=False, )
 
     # dataloading options
-    parser.add_argument('--load_tokenized_text', action='store_true', default=False)
-    parser.add_argument('--load_image_from_huggingface_hub', action='store_true', default=False, )
 
     #
     parser.add_argument('--build_ranking', action='store_true', default=False, )
     parser.add_argument('--eval_on_test_set', action='store_true', default=False, )
-    parser.add_argument('--query_url', type=str, default='dataset_url',
-                        help='dataset name in huggingface')
-    parser.add_argument('--retrieval_mode', type=str, default='text_to_image',
-                        help='image_to_text or text_to_image')
-    parser.add_argument('--run_id', type=str, default='base_pretrain', help='')
-    parser.add_argument('--load_embeddings_from_npy', action='store_true', default=False, )
-    parser.add_argument('--embeddings_file_path', type=str, default=None, help='')
     parser.add_argument('--cluster', action='store_true', default=False, )
 
+    # contrastive learning parameters
+    parser.add_argument('--temp', type=float, default=0.07,
+                        help='temperature for loss function')
+    parser.add_argument('--cl_loss', type=str, default='SimCLR',
+                        choices=['SupCon', 'SimCLR'], help='choose method')
+
+    # eval_freq
+    parser.add_argument('--eval_freq', type=int, default=1,
+                        help='evaluation frequency')
 
     known_args, _ = parser.parse_known_args()
+
     if known_args.enable_deepspeed:
         raise Exception("Windows does not support DeepSpeed")
     else:
@@ -229,23 +228,6 @@ def get_args():
 
     return parser.parse_args(), ds_init
 
-from tqdm import tqdm
-import json
-
-def write_ranking_result_into_trec_sytle(json_path, output_path, tag):
-    # read data
-    data = []
-    with open(json_path, 'r') as f:
-        for line in f:
-            data.append(json.loads(line))
-
-    with open(output_path, 'w') as f:
-        for i in tqdm(range(len(data))):
-            topic_id = list(data[i].keys())[0]
-            rank, score = data[i][topic_id]['rank'], data[i][topic_id]['scores']
-            for j in range(len(rank)):
-                f.write(f'{topic_id} Q0 {rank[j]} {j} {score[j]} {tag}\n')
-        print(f'Write ranking result into {output_path} successfully!')
 
 def main(args, ds_init):
     utils.init_distributed_mode(args)
@@ -258,17 +240,17 @@ def main(args, ds_init):
 
     print(args)
 
-
     device = torch.device(args.device)
 
     # fix the seed for reproducibility
     seed = args.seed + utils.get_rank()
     torch.manual_seed(seed)
     np.random.seed(seed)
+    # random.seed(seed)
 
     cudnn.benchmark = True
 
-    # datasets.config.IN_MEMORY_MAX_SIZE = 32000000000
+    # datasets.config.IN_MEMORY_MAX_SIZE = 16000000000
     print('Set dataset loading memory size to:', datasets.config.IN_MEMORY_MAX_SIZE)
 
     if utils.get_rank() == 0 and args.log_dir is not None:
@@ -277,14 +259,14 @@ def main(args, ds_init):
     else:
         log_writer = None
 
+    data_loader_train = create_armbench_dataset(args, split="train")
+    data_loader_val = create_armbench_dataset(args, split="test")
 
-    query_dataloader, answer_dataloader = create_query_answer_dataset(args)
-    data_loader_train, data_loader_val = query_dataloader, answer_dataloader
     #  set output dir
     if args.eval:
-        exp_tag = f"eval_{args.num_max_bpe_tokens}tokens_{''.join(data_loader_train.dataset.text_features)}_{args.finetune.split('/')[-1]}/"
+        exp_tag = f"eval_{args.task}tokens_{args.finetune.split('/')[-1]}/"
     else:
-        exp_tag = f"{args.model}_{args.epochs}epochs_{args.num_max_bpe_tokens}tokens_{''.join(data_loader_train.dataset.text_features)}_{args.finetune.split('/')[-1]}/"
+        exp_tag = f"{args.model}_{args.epochs}epochs_{args.seed}seed_{args.task}_tasks_{args.finetune.split('/')[-1]}/"
 
     args.output_dir = os.path.join(args.output_dir, exp_tag)
 
@@ -292,17 +274,28 @@ def main(args, ds_init):
         os.makedirs(args.output_dir, exist_ok=True)
 
     if not args.model.endswith(args.task):
-        if args.task in ("flickr30k", "coco_retrieval", "atomic", 'atomic_submission'):
-            model_config = "%s_retrieval" % args.model
-        elif args.task in ("coco_captioning", "nocaps"):
-            model_config = "%s_captioning" % args.model
-        elif args.task in ("imagenet"):
-            model_config = "%s_imageclassification" % args.model
-        else:
+        if args.task in [ 'defection1by1']:
             model_config = "%s_%s" % (args.model, args.task)
+        else:
+            raise Exception("Unknown task %s" % args.task)
     else:
         model_config = args.model
 
+    # initial wandb
+    if utils.is_main_process() and args.enable_wandb:
+        wandb_config = {
+            'lr': args.lr,
+            'min_lr': args.min_lr,
+            'weight_decay': args.weight_decay,
+            'batch_size': args.batch_size,
+            'epochs': args.epochs,
+            'warmup_epochs': args.warmup_epochs,
+            'layer_decay': args.layer_decay,
+            'fine_tune': args.finetune,
+            'task': args.task,
+        }
+        wandb.init(project='armbench_defection',
+                   config=wandb_config, save_code=True)
 
     # print("model_config = %s" % model_config)
     model = create_model(
@@ -311,12 +304,17 @@ def main(args, ds_init):
         drop_path_rate=args.drop_path,
         vocab_size=args.vocab_size,
         checkpoint_activations=args.checkpoint_activations,
+        temp=args.temp,
+        cl_loss=args.cl_loss,
+        num_classes= 3
     )
 
     if args.finetune:
         utils.load_model_and_may_interpolate(args.finetune, model, args.model_key, args.model_prefix)
 
     model.to(device)
+    # if args.task in ['armbenchpick1_nearestref']:
+    #     model._copy_weights()
 
     model_ema = None
     if args.model_ema:
@@ -334,7 +332,6 @@ def main(args, ds_init):
     # print("Model = %s" % str(model_without_ddp))
     print('number of params:', n_parameters)
 
-
     total_batch_size = args.batch_size * args.update_freq * utils.get_world_size()
     num_training_steps_per_epoch = len(data_loader_train.dataset) // total_batch_size
     print("LR = %.8f" % args.lr)
@@ -342,7 +339,6 @@ def main(args, ds_init):
     print("Update frequent = %d" % args.update_freq)
     print("Number of training examples = %d" % len(data_loader_train.dataset))
     print("Number of training training per epoch = %d" % num_training_steps_per_epoch)
-
 
     num_layers = model_without_ddp.get_num_layers()
     if args.layer_decay < 1.0:
@@ -356,9 +352,7 @@ def main(args, ds_init):
     if assigner is not None:
         print("Assigned values = %s" % str(assigner.values))
 
-
     skip_weight_decay_list = model.no_weight_decay()
-
 
     if args.distributed:
         torch.distributed.barrier()
@@ -387,7 +381,6 @@ def main(args, ds_init):
             get_layer_scale=assigner.get_scale if assigner is not None else None)
         loss_scaler = NativeScaler()
 
-
     lr_schedule_values = utils.cosine_scheduler(
         args.lr, args.min_lr, args.epochs, num_training_steps_per_epoch,
         warmup_epochs=args.warmup_epochs, warmup_steps=args.warmup_steps,
@@ -401,60 +394,92 @@ def main(args, ds_init):
 
     # mixup for imagenet
     mixup_fn = None
-    if args.task in ["imagenet", "in1k"]:
-        mixup_active = args.mixup > 0 or args.cutmix > 0. or args.cutmix_minmax is not None
-        if mixup_active:
-            print("Mixup is activated!")
-            mixup_fn = Mixup(
-                mixup_alpha=args.mixup, cutmix_alpha=args.cutmix, cutmix_minmax=args.cutmix_minmax,
-                prob=args.mixup_prob, switch_prob=args.mixup_switch_prob, mode=args.mixup_mode,
-                label_smoothing=args.label_smoothing, num_classes=args.nb_classes)
 
 
 
-    if args.task in ["nlvr2", "flickr30k", "coco_retrieval", "imagenet", 'atomic', 'atomic_submission']:
+    if args.eval:
+        # if args.task in ["armbench3t1", ]:
+        test_stats, task_key = defection_evalate(data_loader_val,
+                                                 model=model,
+                                                 device=device, handler=task_handler, )
 
-        rank_result \
-        = evaluate_submission(query_dataloader, answer_dataloader, model, device, task_handler, args)
+        json_file = f"{args.output_dir}/{args.task}_{args.num_max_bpe_tokens}tokens_{args.finetune.split('/')[-1]}_test_results.json"
 
-        json_file = f"output/{args.task}_{args.num_max_bpe_tokens}tokens_{''.join(query_dataloader.dataset.text_features)}_{args.model}_{args.finetune.split('/')[-1]}_test_results.json"
+        with open(json_file, mode="a+", encoding="utf-8") as writer:
+            writer.write(json.dumps(test_stats, indent=None))
+            writer.write('\n')
+        print("Write results to %s" % json_file)
 
-        rank_file = f"{args.task}_{args.num_max_bpe_tokens}tokens_{''.join(query_dataloader.dataset.text_features)}_{args.model}_{args.finetune.split('/')[-1]}_test_ranking.json"
-        print("Write ranking results to %s" % json_file)
-
-        if args.retrieval_mode == 'image_to_text':
-            image_to_text_rank_file = args.output_dir + '/image_to_text_ranking_' + rank_file
-            with open(image_to_text_rank_file, mode="w", encoding="utf-8") as writer:
-                for key, value in rank_result.items():
-                    writer.write(json.dumps({key: value}, indent=None))
-                    # writer.write(json.dumps(image_to_text_rank, indent=None))
-                    writer.write('\n')
-            print("Write image to text ranking results to %s" % image_to_text_rank_file)
-
-            # convert ranking results into trec style
-            trec_rank_file_name = args.output_dir + '/image_to_text_ranking_' + f"{args.task}_{args.num_max_bpe_tokens}tokens_{''.join(query_dataloader.dataset.text_features)}_{args.model}_{args.finetune.split('/')[-1]}" + '_trec_submission' +'.txt'
-            write_ranking_result_into_trec_sytle(image_to_text_rank_file, trec_rank_file_name, args.run_id)
+        print(
+            f"Accuracy of the network on the {len(data_loader_val.dataset)} test images: {test_stats[task_key]:.3f}%")
 
 
-        elif args.retrieval_mode == 'text_to_image':
-            text_to_image_rank_file = args.output_dir + '/text_to_image_ranking_' + rank_file
-            with open(text_to_image_rank_file, mode="w", encoding="utf-8") as writer:
-                for key, value in rank_result.items():
-                    writer.write(json.dumps({key: value}, indent=None))
-                    writer.write('\n')
-            print("Write text to image ranking results to %s" % text_to_image_rank_file)
+        exit(0)
 
-            # convert ranking results into trec style
-            rank_file_name = args.output_dir + '/text_to_image_ranking_' + f"{args.task}_{args.num_max_bpe_tokens}tokens_{''.join(query_dataloader.dataset.text_features)}_{args.model}_{args.finetune.split('/')[-1]}" + '_trec_submission' + '.txt'
-            write_ranking_result_into_trec_sytle(text_to_image_rank_file, rank_file_name, args.run_id)
+    print(f"Start training for {args.epochs} epochs")
+    start_time = time.time()
 
-        else:
-            raise ValueError("Invalid retrieval mode: %s" % args.retrieval_mode)
+    max_accuracy = 0.0
+    for epoch in range(args.start_epoch, args.epochs):
+        if args.distributed:
+            data_loader_train.sampler.set_epoch(epoch)
+        if log_writer is not None:
+            log_writer.set_step(epoch * num_training_steps_per_epoch * args.update_freq)
+        train_stats = train_one_epoch(
+            model, data_loader_train, optimizer, device, task_handler, epoch,
+            epoch * num_training_steps_per_epoch, lr_schedule_values, loss_scaler,
+            args.clip_grad, args.update_freq, model_ema, log_writer, args.task, mixup_fn,
+        )
+        if args.output_dir and args.save_ckpt:
+            if (epoch + 1) % args.save_ckpt_freq == 0 or epoch + 1 == args.epochs:
+                utils.save_model(
+                    args=args, model=model, model_without_ddp=model_without_ddp, optimizer=optimizer,
+                    loss_scaler=loss_scaler, epoch=epoch, model_ema=model_ema)
+
+        # evaluate on the test set
+        if args.eval_freq > 0 and (epoch + 1) % args.eval_freq == 0:
+            if args.task in ["defection1by1"]:
+                test_stats, task_key = defection_evalate(data_loader_val,
+                                                model=model,
+                                                device=device, handler=task_handler,)
+
+                print(
+                    f"Performance of the network on the {len(data_loader_val.dataset)} val images: {test_stats[task_key]:.1f}%")
+            if max_accuracy < test_stats[task_key]:
+                max_accuracy = test_stats[task_key]
+                if args.output_dir and args.save_ckpt:
+                    utils.save_model(
+                        args=args, model=model, model_without_ddp=model_without_ddp, optimizer=optimizer,
+                        loss_scaler=loss_scaler, epoch="best", model_ema=model_ema)
+
+                print(f'Max performance: {max_accuracy:.2f}%')
+                if log_writer is not None:
+                    log_writer.update(acc=test_stats[task_key], head="perf", step=epoch)
+
+            log_stats = {**{f'train_{k}': v for k, v in train_stats.items()},
+                         **{f'test_{k}': v for k, v in test_stats.items()},
+                         'epoch': epoch,
+                         'n_parameters': n_parameters}
 
 
-    else:
-        raise ValueError("Invalid task: %s" % args.task)
+            if utils.is_main_process() and args.enable_wandb:
+                wandb.log(log_stats)
 
+            if args.output_dir and utils.is_main_process():
+                if log_writer is not None:
+                    log_writer.flush()
+
+                result_file_path = os.path.join(args.output_dir,
+                                                f"{args.task}_{args.num_max_bpe_tokens}tokens_{args.finetune.split('/')[-1]}_test_results.txt")
+                with open(result_file_path, mode="a+", encoding="utf-8") as f:
+                    f.write(json.dumps(log_stats) + "\n")
+
+    total_time = time.time() - start_time
+    total_time_str = str(datetime.timedelta(seconds=int(total_time)))
+    print('Training time {}'.format(total_time_str))
+
+    if utils.is_main_process() and args.enable_wandb:
+        wandb.finish()
 
 
 if __name__ == '__main__':
