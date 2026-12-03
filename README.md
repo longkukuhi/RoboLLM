@@ -25,7 +25,18 @@ Use a CUDA PyTorch environment compatible with the original PyTorch 1.8.1/CUDA 1
 python -m pip install -r requirements.txt
 ```
 
-For identification, extract the [preprocessed split files](https://drive.google.com/file/d/1VKfkmR5xIR9VfXaA5jmn2GamJrLYFSSn/view?usp=drive_web) into the ARMBench data directory. Add the [3-to-1 split files](https://drive.google.com/file/d/11I9h2IF2hydFPeg_fL95PApL8rCqAuj_/view?usp=drive_web) for experiments combining pre-pick and post-pick views. The pick-only loader reads `all_<split>_data.json` and `all_labels.json`. Defect detection reads `<split>_data.npy` records containing `image`, `box` and `label`. Keep their referenced images under the data root. See the [identification loader](armbench/armbench_datasets.py) and [defect loader](armbench/defection_datasets.py).
+For object identification, download the [corrected pick-only split files](https://drive.google.com/file/d/1VKfkmR5xIR9VfXaA5jmn2GamJrLYFSSn/view?usp=drive_web) and extract them into the ARMBench data root alongside `Picks/` and `Reference_Images/`. For multi-view experiments, also extract the [3-to-1 split files](https://drive.google.com/file/d/11I9h2IF2hydFPeg_fL95PApL8rCqAuj_/view?usp=drive_web).
+
+| Identification protocol | Training picks | Test picks | Test index |
+| --- | ---: | ---: | --- |
+| Pick image only | 185,493 | 50,000 | `all_test_data.json` |
+| Three views per pick | 158,678 | 43,548 | `test_data_3t1.json` |
+
+**Split correction (December 2026).** The previous `ID_json_files.zip` contained only the 6,452 test picks and 26,815 training picks outside the three-view subset. If you downloaded it previously, extract the corrected ZIP over the old indexes. The pick-only test index now matches all 50,000 IDs in the official ARMBench `testset`, in the same order. The training index includes the 185,493 official training picks with a positive reference image. Two additional official training picks have no positive reference images. Each pick keeps its original label and within-basket candidates. The corrected ZIP has SHA-256 `97b6bc7c4f257dc25c599b293fc00e89fbf582b7c2bffc5af7a194a96e437cb3`.
+
+The ZIP also includes the original whole-gallery index, `all_test_ref_img_paths.json`, with 185,031 reference images across 46,577 products. The data and official split are from [Amazon ARMBench](https://www.armbench.com/).
+
+For defect detection, prepare `<split>_data.npy` records containing `image`, `box` and `label`. Keep their referenced images under the data root. See the [identification loader](armbench/armbench_datasets.py) and [defect loader](armbench/defection_datasets.py).
 
 ## Run a task
 
@@ -48,7 +59,7 @@ python -m armbench.defection_id --model beit3_base_patch16_224 --input_size 224 
   --warmup_epochs 3 --drop_path 0.2 --weight_decay 0.05 --save_ckpt_freq 1
 ```
 
-Identification evaluates against each pick’s basket by default. To evaluate against the whole gallery, pass `--gallery all` and supply `all_test_ref_img_paths.json` in the data root. The file maps product IDs to lists of filenames under `Reference_Images/<product ID>/`. Use `armbench3t1` for multi-view identification. During training, a separate validation split selects the best checkpoint when its indexes are available. With training and test data alone, the examples save regular checkpoints and leave the test set for final evaluation. Use `--validation_split test` to reproduce the original test-based selection protocol, or `--eval_freq 0` to skip training-time evaluation. For test evaluation, pass `--eval` and set `--finetune` to the fine-tuned checkpoint for the chosen task and model size.
+Identification evaluates against each pick’s basket by default. To evaluate against the whole gallery, pass `--gallery all`. The pick-only ZIP supplies `all_test_ref_img_paths.json` in the data root. The file maps product IDs to lists of filenames under `Reference_Images/<product ID>/`. Use `armbench3t1` for multi-view identification. During training, a separate validation split selects the best checkpoint when its indexes are available. With training and test data alone, the examples save regular checkpoints and leave the test set for final evaluation. Use `--validation_split test` to reproduce the original test-based selection protocol, or `--eval_freq 0` to skip training-time evaluation. For test evaluation, pass `--eval` and set `--finetune` to the fine-tuned checkpoint for the chosen task and model size.
 
 ## Citation
 ```bibtex
