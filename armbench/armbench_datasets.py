@@ -18,7 +18,6 @@ from beit3_tools.glossary import normalize_word
 from beit3_tools.randaug import RandomAugment
 
 # AtoMiC
-from datasets import load_dataset
 import sys
 import numpy as np
 from PIL import Image
@@ -460,7 +459,7 @@ class ArmbenchRefDataset(Beit3baseDataset):
             for id in ref_ids:
                 self.ref_ids.add(id)
 
-        self.per_pick_ref_ids = np.array(self.per_pick_ref_ids, dtype=object)
+        self.pick_to_gallery = dict(zip(self.pick_ids, self.per_pick_ref_ids))
         # all ref ids
         # self.ref_ids = list(set(self.per_pick_ref_ids))
 
@@ -495,27 +494,9 @@ class ArmbenchRefDataset(Beit3baseDataset):
 
     def _get_per_pick_ref_ids(self, pick_id):
         if isinstance(pick_id, list):
-            ref_ids = []
-            for id in pick_id:
-                index = self.pick_ids == id
-                per_pick_ref_id = self.per_pick_ref_ids[index].tolist()[0]
-                ref_ids.append(per_pick_ref_id)
-            pick_ref_ids_indx = []
-            for per_pick_ref_ids in ref_ids:
-                per_pick_ref_ids_index = []
-                for ref_id in per_pick_ref_ids:
-                      per_pick_ref_ids_index.extend(self.refid_to_index[ref_id])
-                pick_ref_ids_indx.append(per_pick_ref_ids_index)
-
-            return pick_ref_ids_indx
-        elif isinstance(pick_id, int):
-            ref_ids =  self.per_pick_ref_ids[self.pick_ids==pick_id]
-            pick_ref_ids_indx = []
-            for ref_id in ref_ids:
-                pick_ref_ids_indx.extend(self.refid_to_index[ref_id])
-            return pick_ref_ids_indx
-        else:
-            raise RuntimeError("pick_id must be either int or list")
+            return [self._get_per_pick_ref_ids(key) for key in pick_id]
+        return [index for item_id in self.pick_to_gallery[str(pick_id)]
+                for index in self.refid_to_index[item_id]]
 
     def _get_item_id(self, index):
         if isinstance(index, list):
@@ -592,7 +573,7 @@ class ArmbenchRefDatasetAllRef(Beit3baseDataset):
 
     def _get_image_text_example(self, index: int, data: dict):
         img = self._get_image(index)
-        data["image"] = img
+        data["ref_image"] = img
         data["ref_id"] = index #self.index_to_refid[index]
 
         # text_segment = item["text_segment"]
@@ -613,6 +594,29 @@ class ArmbenchRefDatasetAllRef(Beit3baseDataset):
 
 
 from beit3_tools.beit3_datasets import create_dataloader, build_transform, get_sentencepiece_model_for_beit3
+
+
+def evaluation_split(args):
+    if args.eval:
+        return "test"
+    if args.eval_freq <= 0:
+        return None
+    if args.validation_split != "auto":
+        return args.validation_split
+
+    if args.task == "defection1by1":
+        indexes = ["val_data.npy"]
+    elif args.task == "armbench3t1":
+        indexes = ["val_data_3t1.json"]
+    else:
+        indexes = ["all_val_data.json"]
+    if getattr(args, "gallery", "basket") == "all":
+        indexes.append("all_val_ref_img_paths.json")
+    missing = [name for name in indexes if not os.path.isfile(os.path.join(args.data_path, name))]
+    if missing:
+        print("Skipping validation and best-checkpoint selection. Missing " + ", ".join(missing))
+        return None
+    return "val"
 
 
 def create_armbench_dataset(args, split):
@@ -685,7 +689,8 @@ def creat_ref_dataset(args, split):
     else:
         batch_size = int(args.batch_size * 1.5)
 
-    dataset = ArmbenchRefDataset(
+    dataset_class = ArmbenchRefDatasetAllRef if getattr(args, "gallery", "basket") == "all" else ArmbenchRefDataset
+    dataset = dataset_class(
         data_path=args.data_path,
         split=split,
         transform=transform,
@@ -696,7 +701,7 @@ def creat_ref_dataset(args, split):
 
     dataloader = create_dataloader(
         dataset, is_train=is_train, batch_size=batch_size,
-        num_workers=args.num_workers, pin_mem=args.pin_mem, dist_eval=args.dist_eval,
+        num_workers=args.num_workers, pin_mem=args.pin_mem, dist_eval=False,
     )
 
     return dataloader

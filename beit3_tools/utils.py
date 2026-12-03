@@ -21,10 +21,9 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
-from torch._six import inf
 from torchmetrics import Metric
 from tensorboardX import SummaryWriter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import logging
 
 def bool_flag(s):
@@ -410,7 +409,7 @@ def get_grad_norm_(parameters, norm_type: float = 2.0) -> torch.Tensor:
     if len(parameters) == 0:
         return torch.tensor(0.)
     device = parameters[0].grad.device
-    if norm_type == inf:
+    if norm_type == math.inf:
         total_norm = max(p.grad.detach().abs().max().to(device) for p in parameters)
     else:
         total_norm = torch.norm(torch.stack([torch.norm(p.grad.detach(), norm_type).to(device) for p in parameters]),
@@ -425,7 +424,8 @@ def cosine_scheduler(base_value, final_value, epochs, niter_per_ep, warmup_epoch
     if warmup_steps > 0:
         warmup_iters = warmup_steps
     print("Set warmup steps = %d" % warmup_iters)
-    if warmup_epochs > 0:
+    warmup_iters = min(warmup_iters, epochs * niter_per_ep)
+    if warmup_iters > 0:
         warmup_schedule = np.linspace(start_warmup_value, base_value, warmup_iters)
 
     if sched_type == "cos":
@@ -467,9 +467,16 @@ def save_model(args, epoch, model, model_without_ddp, optimizer, loss_scaler, mo
         model.save_checkpoint(save_dir=args.output_dir, tag="checkpoint-%s" % epoch, client_state=client_state)
 
 
+def _load_cpu_checkpoint(path):
+    # Our training checkpoints include the argparse configuration alongside tensor weights.
+    context = torch.serialization.safe_globals([argparse.Namespace]) if hasattr(torch.serialization, "safe_globals") else nullcontext()
+    with context:
+        return torch.load(path, map_location="cpu")
+
+
 def auto_load_model(args, model, model_without_ddp, optimizer, loss_scaler, model_ema=None):
     output_dir = Path(args.output_dir)
-    if loss_scaler is not None:
+    if loss_scaler is not None or args.eval:
         # torch.amp
         if args.auto_resume and len(args.resume) == 0:
             import glob
@@ -488,10 +495,10 @@ def auto_load_model(args, model, model_without_ddp, optimizer, loss_scaler, mode
                 checkpoint = torch.hub.load_state_dict_from_url(
                     args.resume, map_location='cpu', check_hash=True)
             else:
-                checkpoint = torch.load(args.resume, map_location='cpu')
+                checkpoint = _load_cpu_checkpoint(args.resume)
             model_without_ddp.load_state_dict(checkpoint['model'])
             print("Resume checkpoint %s" % args.resume)
-            if 'optimizer' in checkpoint and 'epoch' in checkpoint:
+            if not args.eval and 'optimizer' in checkpoint and 'epoch' in checkpoint:
                 optimizer.load_state_dict(checkpoint['optimizer'])
                 args.start_epoch = checkpoint['epoch'] + 1
                 if hasattr(args, 'model_ema') and args.model_ema:
@@ -525,7 +532,7 @@ def load_model_and_may_interpolate(ckpt_path, model, model_key, model_prefix):
         checkpoint = torch.hub.load_state_dict_from_url(
             ckpt_path, map_location='cpu', check_hash=True)
     else:
-        checkpoint = torch.load(ckpt_path, map_location='cpu')
+        checkpoint = _load_cpu_checkpoint(ckpt_path)
 
     print("Load ckpt from %s" % ckpt_path)
     checkpoint_model = None
@@ -540,7 +547,7 @@ def load_model_and_may_interpolate(ckpt_path, model, model_key, model_prefix):
 
     state_dict = model.state_dict()
     for k in ['head.weight', 'head.bias']:
-        if k in checkpoint_model and checkpoint_model[k].shape != state_dict[k].shape:
+        if k in checkpoint_model and (k not in state_dict or checkpoint_model[k].shape != state_dict[k].shape):
             print(f"Removing key {k} from pretrained checkpoint")
             del checkpoint_model[k]
 

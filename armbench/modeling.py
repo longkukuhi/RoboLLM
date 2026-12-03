@@ -6,7 +6,6 @@ import numpy as np
 from beit3_tools import utils
 from beit3_tools.modeling_utils import BEiT3Wrapper, _get_base_config, _get_large_config
 from beit3_tools.modeling_finetune import TwoLayerMLP, Pooler
-from CL_tools.losses import SupConLoss
 
 
 class BEiT3ForArmBench3t1Retrieval(BEiT3Wrapper):
@@ -201,83 +200,8 @@ class BEiTForArmBenchRetrieval(BEiT3Wrapper):
             return loss, query_vision_cls, language_cls
 
 
-class BEiTForArmbench(BEiT3Wrapper):
-    def __init__(
-            self,
-            args,
-            norm_layer=nn.LayerNorm,
-            **kwargs
-    ):
-        def __init__(
-                self,
-                args,
-                norm_layer=nn.LayerNorm,
-                **kwargs
-        ):
-            super(BEiTForArmBenchRetrieval, self).__init__(args=args)
-            embed_dim = args.encoder_embed_dim
-            # self.language_head = nn.Linear(embed_dim, embed_dim, bias=False)
-
-            # self.language_head.apply(self._init_weights)
-
-            self.fc_norm = norm_layer(embed_dim)
-            self.fc_norm.apply(self._init_weights)
-
-            self.criterion = utils.ClipLoss(
-                rank=utils.get_rank(),
-                world_size=utils.get_world_size(),
-            )
-            self.logit_scale = nn.Parameter(torch.ones([]) * np.log(1 / 0.07))
-
-        def forward(self, query_images=None, ref_image=None, text_description=None, padding_mask=None, only_infer=False,
-                    **kwargs):
-            if query_images is not None:
-                image0 = query_images
-
-                outputs = self.beit3(
-                    textual_tokens=None,
-                    visual_tokens=image0,
-                    text_padding_position=None,
-                )
-                x = outputs["encoder_out"]
-                t = x[:, 1:, :]
-                cls_x = self.fc_norm(t.mean(1))
-                query_vision_cls = cls_x
-            else:
-                query_vision_cls = None
-
-            if ref_image is not None:
-                outputs = self.beit3(
-                    textual_tokens=None,
-                    visual_tokens=ref_image,
-                    text_padding_position=None,
-                )
-                x = outputs["encoder_out"]
-                t = x[:, 1:, :]
-                cls_x = self.fc_norm(t.mean(1))
-                ref_vision_cls = cls_x
-            else:
-                ref_vision_cls = None
-
-            if text_description is not None:
-                outputs = self.beit3(
-                    textual_tokens=text_description,
-                    visual_tokens=None,
-                    text_padding_position=padding_mask,
-                )
-                x = outputs["encoder_out"]
-                language_cls = self.language_head(x[:, 0, :])
-                language_cls = F.normalize(language_cls, dim=-1)
-            else:
-                language_cls = None
-
-            if only_infer:
-                return query_vision_cls, ref_vision_cls
-            else:
-                loss, logits_per_query, logits_per_ref = self.criterion(
-                    query_vision_cls, ref_vision_cls, self.logit_scale.exp())
-
-                return loss, query_vision_cls, language_cls
+class BEiTForArmbench(BEiTForArmBenchRetrieval):
+    pass
 
 
 class BEiTForArmBenchCLloss(BEiT3Wrapper):
@@ -419,7 +343,7 @@ class BEiTForArmBenchRetrievalNearestRef(BEiT3Wrapper):
                 ref_vision_cls = []
                 for ref_images_per_query in ref_images:
 
-                    ref_images = [ref_image.to('cuda', non_blocking=True).unsqueeze(0) for ref_image in ref_images_per_query]
+                    ref_images = [image.to(query_images.device, non_blocking=True).unsqueeze(0) for image in ref_images_per_query]
                     ref_images = torch.cat(ref_images, dim=0)
                     outputs = self.beit3(
                         textual_tokens=None,
@@ -457,10 +381,10 @@ class BEiTForArmBenchRetrievalNearestRef(BEiT3Wrapper):
             for i in range(len(ref_vision_cls)):
                 ref_vision_cls[i] = F.normalize(ref_vision_cls[i], dim=-1)
                 # calulate the L2 distance between query and ref
-                distances = torch.tensor([((query_vision_cls[i]-cls)**2).sum(axis=0)  for cls in ref_vision_cls[i]])
+                distances = (ref_vision_cls[i] - query_vision_cls[i]).square().sum(dim=-1)
                 # distances = [torch.cdist(query_vision_cls[i], cls) for cls in ref_vision_cls[i]]
                 min_idx = torch.argmin(distances) #.tolist()
-                nearest_ref_cls.append(ref_vision_cls[i][[min_idx]])
+                nearest_ref_cls.append(ref_vision_cls[i][min_idx])
             nearest_ref_cls = torch.stack(nearest_ref_cls, dim=0)
             # distances = [torch.cdist(query_vision_cls, cls) for cls_list in ref_vision_cls for cls in cls_list]
             # nearest_ref_cls = ref_vision_cls[torch.argmin(distances)[0]]

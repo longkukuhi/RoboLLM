@@ -25,14 +25,14 @@ from beit3_tools.optim_factory import create_optimizer, get_parameter_groups, \
 from beit3_tools.engine_for_finetuning import train_one_epoch, get_handler, evaluate
 from beit3_tools.beit3_datasets import create_downstream_dataset
 from beit3_tools.utils import NativeScalerWithGradNormCount as NativeScaler
-from beit3_tools import utils
+from beit3_tools import modeling_finetune, utils  # register the BEiT-3 timm models
 
 
 def get_args():
     parser = argparse.ArgumentParser('BEiT fine-tuning and evaluation script for image classification', add_help=False)
 
     # Model parameters
-    parser.add_argument('--model', default='beit_base_patch16_224', type=str, metavar='MODEL',
+    parser.add_argument('--model', default='beit3_base_patch16_224', type=str, metavar='MODEL',
                         help='Name of model to train')
     parser.add_argument('--task', type=str, required=True, 
                         choices=['nlvr2', 'vqav2', 'flickr30k', 'coco_retrieval', 'coco_captioning', 'nocaps', 'imagenet'], 

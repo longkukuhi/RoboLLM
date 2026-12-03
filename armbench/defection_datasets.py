@@ -18,7 +18,6 @@ from beit3_tools.glossary import normalize_word
 from beit3_tools.randaug import RandomAugment
 
 # AtoMiC
-from datasets import load_dataset
 import sys
 import numpy as np
 from PIL import Image
@@ -49,11 +48,10 @@ class ArmbenchDefectionDataset(Beit3baseDataset):
             if not img_path.endswith('.jpg'):
                 img_path = img_path + '.jpg'
             img_path = os.path.join(self.data_path, img_path)
-            if box != [0,0,0,0]:
-                box = [int(x) for x in box]
-                img = Image.open(img_path).convert("RGB").crop(box)
-            else:
-                img = Image.open(img_path).convert("RGB")
+            with Image.open(img_path) as source:
+                img = source.convert("RGB")
+            if any(box):
+                img = img.crop(tuple(int(x) for x in box))
 
             img = self.transform(img)
             data["image"] = img
@@ -92,7 +90,7 @@ def create_armbench_dataset(args, split):
 
     dataloader = create_dataloader(
         dataset, is_train=is_train, batch_size=batch_size,
-        num_workers=args.num_workers, dist_eval=args.distributed,
+        num_workers=args.num_workers, dist_eval=args.dist_eval,
         pin_mem=args.pin_mem,
     )
 

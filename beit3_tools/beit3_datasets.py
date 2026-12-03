@@ -24,7 +24,6 @@ from beit3_tools.glossary import normalize_word
 from beit3_tools.randaug import RandomAugment
 
 # AtoMiC
-from datasets import load_dataset
 import sys
 import numpy as np
 from PIL import Image
@@ -721,6 +720,8 @@ class BaseAtoMicDataset(torch.utils.data.Dataset):
                   load_image_from_huggingface_hub=True, ):
 
 
+        from datasets import load_dataset
+
         self.load_image_from_huggingface_hub = load_image_from_huggingface_hub
         if self.load_image_from_huggingface_hub:
             print("load images data from huggingface hub: ")
@@ -784,6 +785,8 @@ class AtoMicDataset(BaseAtoMicDataset):
                  tokenizer, num_max_bpe_tokens, text_features=None,
                  data_path=None, load_tokenized_text=True):
         # load dataset from huggingface
+        from datasets import load_dataset
+
         super().__init__(args, data_path, load_tokenized_text=args.load_tokenized_text,
                          load_image_from_huggingface_hub=args.load_image_from_huggingface_hub)
 
@@ -841,7 +844,7 @@ class AtoMicDataset(BaseAtoMicDataset):
         for image_id in self.qrels['image_id']:
             idx = self.image_id2row_dict[image_id]
             try:
-                iamge = self.images[idx]['image']
+                image = self.images[idx]['image']
                 image = self.transform(image)
             except:
                 print(f"image_id: {image_id} does not have image")
@@ -978,6 +981,8 @@ class AtoMicDatasetanswer(torch.utils.data.Dataset):
 
         # super().__init__(data_path, load_tokenized_text=args.load_tokenized_text,
         #                  load_image_from_huggingface_hub=args.load_image_from_huggingface_hub)
+        from datasets import load_dataset
+
         super().__init__()
 
         self.args = args
@@ -1135,6 +1140,8 @@ class AtoMicDatasetquery(torch.utils.data.Dataset):
 
         # super().__init__(data_path, load_tokenized_text=args.load_tokenized_text,
         #                  load_image_from_huggingface_hub=args.load_image_from_huggingface_hub)
+        from datasets import load_dataset
+
         super().__init__()
         self.tokenizer = tokenizer
         self.num_max_bpe_tokens = num_max_bpe_tokens

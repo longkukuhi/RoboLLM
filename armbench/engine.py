@@ -1,21 +1,39 @@
 import math
+from collections import Counter
 import os.path
 import sys
 import json
 from typing import Iterable, Optional
 
-from sklearn.metrics import confusion_matrix, classification_report
+from sklearn.metrics import classification_report
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from timm.utils import accuracy, ModelEma
+from timm.utils import ModelEma
+from timm.data.mixup import Mixup, mixup_target
 from timm.loss import LabelSmoothingCrossEntropy, SoftTargetCrossEntropy
 from beit3_tools.beit3_datasets import get_sentencepiece_model_for_beit3
 import numpy as np
 from beit3_tools import utils
 from tqdm import tqdm
 import os
+
+
+def _local_eval_count(loader):
+    sampler = loader.sampler
+    if isinstance(sampler, torch.utils.data.DistributedSampler):
+        # DistributedSampler pads with repeats so all ranks run equally many forwards.
+        return len(range(sampler.rank, len(loader.dataset), sampler.num_replicas))
+    return len(loader.dataset)
+
+
+def _sum_counts(counts):
+    if utils.is_dist_avail_and_initialized():
+        if torch.distributed.get_backend() == "nccl":
+            counts = counts.cuda()
+        torch.distributed.all_reduce(counts)
+    return counts.cpu()
 
 
 class TaskHandler(object):
@@ -37,187 +55,9 @@ class TaskHandler(object):
         raise NotImplementedError()
 
 
-class ArmbenchHandlerAllref(object):
-    def __init__(self,) -> None:
-        super().__init__()
-        self.query_image_feats = []
-        self.ref_image_feats = []
-        self.text_feats = []
-        self.pick_ids = []
-        self.ref_ids = []
-        self.metric_logger = None
-
-
-    def train_batch(self, model, query_images, ref_image, pick_id, language_tokens=None, padding_mask=None):
-        # calculate query and ref features
-        loss, _, _ = model(query_images=query_images, ref_image=ref_image)
-        # calculate cross entropy loss
-
-        return {
-            "loss": loss,
-        }
-
-
-    def before_eval(self, metric_logger, **kwargs):
-        self.query_image_feats.clear()
-        self.ref_image_feats.clear()
-        self.text_feats.clear()
-        self.pick_ids.clear()
-        self.ref_ids.clear()
-        self.metric_logger = metric_logger
-
-    def eval_batch(self, model,  query_images=None,  ref_image=None, pick_id=None, ref_id=None, padding_mask=None):
-        if query_images is not None and ref_image is not None:
-            query_vision_cls, ref_vision_cls = model(query_images=query_images, ref_image=ref_image, only_infer=True)
-            self.query_image_feats.append(query_vision_cls.detach().cpu())
-            self.ref_image_feats.append(ref_vision_cls.detach().cpu())
-            # self.text_feats.append(language_cls.clone())
-            self.pick_ids.append(pick_id.detach().cpu())
-            self.ref_ids.append(ref_id.detach().cpu())
-
-        elif query_images is not None and ref_image is None:
-            query_vision_cls, _ = model(query_images=query_images, only_infer=True)
-            self.query_image_feats.append(query_vision_cls.detach().cpu())
-            self.pick_ids.append(pick_id.detach().cpu())
-
-        elif query_images is None and ref_image is not None:
-            _, ref_vision_cls = model(ref_image=ref_image, only_infer=True)
-            self.ref_image_feats.append(ref_vision_cls.detach().cpu())
-            self.ref_ids.append(ref_id.detach().cpu())
-
-    def calculate_recall_at_k(self, topk, labels, ref_item_ids, k=10):
-        correct = 0.0
-        for i in range(len(labels)):
-            if labels[i] in [ref_item_ids[index] for index in topk[i].tolist()]:
-                correct += 1.0
-
-        return correct / len(labels)
-
-    def calculate_accuracy_at_k(self, topk, labels, ref_item_ids, k=10):
-        correct = 0.0
-        from collections import Counter
-        for i in range(len(labels)):
-            predict_label = Counter([ref_item_ids[index] for index in topk[i].tolist()]).most_common(1)[0][0]
-            if predict_label == labels[i]:
-                correct += 1.0
-
-        return correct / len(labels)
-
-    def after_eval(self, query_dataloader, ref_dataloader, build_ranking=False, **kwargs):
-
-        # query_image_feats = {}
-        # for feats, ids in zip(self.query_image_feats, self.pick_ids):
-        #     for i, _idx in enumerate(ids):
-        #         idx = _idx.item()
-        #         if idx not in query_image_feats:
-        #             query_image_feats[idx] = feats[i]
-        #
-        pickids = torch.cat(self.pick_ids, dim=0)
-        refids = torch.cat(self.ref_ids, dim=0)
-        # iids = []
-        # sorted_tensors = []
-        # for key in sorted(query_image_feats.keys()):
-        #     sorted_tensors.append(query_image_feats[key].view(1, -1))
-        #     iids.append(key)
-        #
-        query_cls_feats = torch.Tensor.float(torch.cat(self.query_image_feats, dim=0))  # .to('cuda')
-        ref_cls_feats = torch.Tensor.float(torch.cat(self.ref_image_feats, dim=0))  # .to('cuda')
-
-        labels = query_dataloader.dataset._get_class_id(pickids.tolist())
-        ref_item_ids = ref_dataloader.dataset._get_item_id(refids.tolist())
-
-        scores = query_cls_feats @ ref_cls_feats.t()
-
-        pickids = torch.LongTensor(pickids).to(scores.device)
-        refids = torch.LongTensor(refids).to(scores.device)
-        # labels = labels.to(scores.device)
-        # ref_item_ids = ref_item_ids.to(scores.device)
-
-        # iids = torch.LongTensor(iids).to(scores.device)
-
-        print("scores: {}".format(scores.size()))
-        print("pickids: {}".format(pickids.size()))
-        print("refids: {}".format(refids.size()))
-
-        # topk10 = scores.topk(10, dim=1)
-        topk5 = scores.topk(5, dim=1)
-        topk3 = scores.topk(3, dim=1)
-        topk2 = scores.topk(2, dim=1)
-        topk1 = scores.topk(1, dim=1)
-
-        # topk10_iids = refids[topk10.indices]
-        topk5_iids = refids[topk5.indices]
-        topk3_iids = refids[topk3.indices]
-        topk2_iids = refids[topk2.indices]
-        topk1_iids = refids[topk1.indices]
-
-        # topk10_iids = topk10_iids.detach().cpu()
-        topk5_iids = topk5_iids.detach().cpu()
-        topk3_iids = topk3_iids.detach().cpu()
-        topk2_iids = topk2_iids.detach().cpu()
-        topk1_iids = topk1_iids.detach().cpu()
-
-        # tr_r10 = self.calculate_recall_at_k(topk10_iids, labels, ref_item_ids, k=10)
-        tr_r5 = self.calculate_recall_at_k(topk5_iids, labels, ref_item_ids, k=5)
-        tr_r3 = self.calculate_recall_at_k(topk3_iids, labels, ref_item_ids, k=3)
-        tr_r2 = self.calculate_recall_at_k(topk2_iids, labels, ref_item_ids, k=2)
-        tr_r1 = self.calculate_recall_at_k(topk1_iids, labels, ref_item_ids, k=1)
-
-        # acc_r10 = self.calculate_accuracy_at_k(topk10_iids, labels, ref_item_ids, k=10)
-        acc_r5 = self.calculate_accuracy_at_k(topk5_iids, labels, ref_item_ids, k=5)
-        acc_r3 = self.calculate_accuracy_at_k(topk3_iids, labels, ref_item_ids, k=3)
-        acc_r2 = self.calculate_accuracy_at_k(topk2_iids, labels, ref_item_ids, k=2)
-        acc_r1 = self.calculate_accuracy_at_k(topk1_iids, labels, ref_item_ids, k=1)
-
-        eval_result = {
-            "tr_r1": tr_r1 * 100.0,
-            "tr_r2": tr_r2 * 100.0,
-            "tr_r3": tr_r3 * 100.0,
-            "tr_r5": tr_r5 * 100.0,
-
-            # "tr_r10": tr_r10 * 100.0,
-
-            "acc_r1": acc_r1 * 100.0,
-            "acc_r2": acc_r2 * 100.0,
-            "acc_r3": acc_r3 * 100.0,
-            "acc_r5": acc_r5 * 100.0,
-            # "acc_r10": acc_r10 * 100.0,
-
-            "average_score": (tr_r1 + tr_r2 + tr_r3 + tr_r5 + acc_r1 + acc_r2 + acc_r3 + acc_r5) / 8.0
-        }
-
-        print('* Eval result = %s' % json.dumps(eval_result))
-        return eval_result, "average_score"
-
-        # if build_ranking:
-        #     return eval_result, "average_score", text_to_image_rank, image_to_text_rank
-        #
-        # else:
-        #     return eval_result, "average_score"
-
-    def eval_batch(self, model, pick_image=None, ref_image=None, pick_id=None, ref_id=None, padding_mask=None):
-        query_images = pick_image
-
-        if query_images is not None and ref_image is not None:
-            query_vision_cls, ref_vision_cls = model(query_images=query_images, ref_image=ref_image, only_infer=True)
-            self.query_image_feats.append(query_vision_cls.detach().cpu())
-            self.ref_image_feats.append(ref_vision_cls.detach().cpu())
-            # self.text_feats.append(language_cls.clone())
-            self.pick_ids.append(pick_id.detach().cpu())
-            self.ref_ids.append(ref_id.detach().cpu())
-
-        elif query_images is not None and ref_image is None:
-            query_vision_cls, _ = model(query_images=query_images, only_infer=True)
-            self.query_image_feats.append(query_vision_cls.detach().cpu())
-            self.pick_ids.append(pick_id.detach().cpu())
-
-        elif query_images is None and ref_image is not None:
-            _, ref_vision_cls = model(ref_image=ref_image, only_infer=True)
-            self.ref_image_feats.append(ref_vision_cls.detach().cpu())
-            self.ref_ids.append(ref_id.detach().cpu())
-
-
 class ArmbenchHandler(object):
+    whole_gallery = False
+
     def __init__(self,) -> None:
         super().__init__()
         self.query_image_feats = []
@@ -246,147 +86,44 @@ class ArmbenchHandler(object):
         self.ref_ids.clear()
         self.metric_logger = metric_logger
 
-    def eval_batch(self, model,  query_images=None,  ref_image=None, pick_id=None, ref_id=None, padding_mask=None):
-        if query_images is not None and ref_image is not None:
-            query_vision_cls, ref_vision_cls = model(query_images=query_images, ref_image=ref_image, only_infer=True)
-            self.query_image_feats.append(query_vision_cls.detach().cpu())
-            self.ref_image_feats.append(ref_vision_cls.detach().cpu())
-            # self.text_feats.append(language_cls.clone())
-            self.pick_ids.append(pick_id.detach().cpu())
-            self.ref_ids.append(ref_id.detach().cpu())
-
-        elif query_images is not None and ref_image is None:
-            query_vision_cls, _ = model(query_images=query_images, only_infer=True)
-            self.query_image_feats.append(query_vision_cls.detach().cpu())
-            self.pick_ids.append(pick_id.detach().cpu())
-
-        elif query_images is None and ref_image is not None:
-            _, ref_vision_cls = model(ref_image=ref_image, only_infer=True)
-            self.ref_image_feats.append(ref_vision_cls.detach().cpu())
-            self.ref_ids.append(ref_id.detach().cpu())
-
-    def calculate_recall_at_k(self, topk, labels, ref_dataloader,  k=10):
-        correct = 0.0
-        for i in range(len(labels)):
-            predict_label = ref_dataloader.dataset._get_item_id(topk[i].tolist())
-            if labels[i] in predict_label:
-                correct += 1.0
-
-        return correct / len(labels)
-
-    def calculate_accuracy_at_k(self, topk, labels, ref_dataloader, k=10):
-        correct = 0.0
-        from collections import Counter
-        for i in range(len(labels)):
-            predict_label = ref_dataloader.dataset._get_item_id(topk[i].tolist())
-            predict_label = Counter(predict_label).most_common(1)[0][0]
-            if predict_label == labels[i]:
-                correct += 1.0
-
-        return correct / len(labels)
 
     def after_eval(self, query_dataloader, ref_dataloader, build_ranking=False, **kwargs):
+        # Each rank has the full reference gallery and its assigned query rows.
+        refs = torch.cat(self.ref_image_feats).float()
+        ref_ids = torch.cat(self.ref_ids).tolist()
+        ref_rows = {ref_id: row for row, ref_id in enumerate(ref_ids)}
+        count = _local_eval_count(query_dataloader)
+        pick_indices = torch.cat(self.pick_ids)[:count].tolist()
+        queries = torch.cat(self.query_image_feats)[:count].float()
+        pick_ids = query_dataloader.dataset._get_pick_id(pick_indices)
+        labels = query_dataloader.dataset._get_class_id(pick_indices)
+        cutoffs = (1, 2, 3, 5)
+        hits = torch.zeros(2, len(cutoffs), dtype=torch.long)
 
-        pickids = torch.cat(self.pick_ids, dim=0)
-        refids = torch.cat(self.ref_ids, dim=0)
+        for query, pick_id, label in zip(queries, pick_ids, labels):
+            if self.whole_gallery:
+                gallery = ref_ids
+                scores = refs @ query
+            else:
+                gallery = ref_dataloader.dataset._get_per_pick_ref_ids(pick_id)
+                if not gallery:
+                    raise ValueError(f"No reference images in the gallery for pick {pick_id}")
+                scores = refs[[ref_rows[ref_id] for ref_id in gallery]] @ query
+            for column, k in enumerate(cutoffs):
+                top = scores.topk(min(k, len(gallery))).indices.tolist()
+                predictions = ref_dataloader.dataset._get_item_id([gallery[i] for i in top])
+                hits[0, column] += int(label in predictions)
+                hits[1, column] += int(Counter(predictions).most_common(1)[0][0] == label)
 
-        query_cls_feats = torch.Tensor.float(torch.cat(self.query_image_feats, dim=0))  # .to('cuda')
-        ref_cls_feats = torch.Tensor.float(torch.cat(self.ref_image_feats, dim=0))  # .to('cuda')
-
-        labels = query_dataloader.dataset._get_class_id(pickids.tolist())
-        ref_item_ids = ref_dataloader.dataset._get_item_id(refids.tolist())
-
-        scores = query_cls_feats @ ref_cls_feats.t()
-
-        pickids = torch.LongTensor(pickids).to(scores.device)
-        refids = torch.LongTensor(refids).to(scores.device)
-        # labels = labels.to(scores.device)
-        # ref_item_ids = ref_item_ids.to(scores.device)
-
-        # iids = torch.LongTensor(iids).to(scores.device)
-
-        print("scores: {}".format(scores.size()))
-        print("pickids: {}".format(pickids.size()))
-        print("refids: {}".format(refids.size()))
-
-        # select score base on pickids and ref gallary ids
-        pick_ids =  query_dataloader.dataset._get_pick_id(pickids.tolist()) # real pick ids in string
-        per_pick_ref_ids = ref_dataloader.dataset._get_per_pick_ref_ids(pick_ids)
-        # per_pick_ref_ids = torch.as_tensor(per_pick_ref_ids).to(scores.device)
-        # per_pick_ref_ids = torch.LongTensor(per_pick_ref_ids).to(scores.device)
-        per_pick_ref_ids = np.array(per_pick_ref_ids, dtype=object)
-        # select score base on pickids and ref gallary ids
-        # per_pick_ref_ids = torch.tensor([1,2,3,6,10,12])
-
-        all_topk5_iids = []
-        all_topk3_iids = []
-        all_topk2_iids = []
-        all_topk1_iids = []
-
-        for i in range(len(scores)):
-            reduced_scores = scores[i][per_pick_ref_ids[i]]
-            # reduced_scores = scores[i,[23, 24, 25, 26, 27, 28, 29, 30, 31, 32]]
-            topk5 = reduced_scores.topk(5, dim=0)
-            topk3 = reduced_scores.topk(3, dim=0)
-            topk2 = reduced_scores.topk(2, dim=0)
-            topk1 = reduced_scores.topk(1, dim=0)
-
-            per_pick_ref_id = np.array(per_pick_ref_ids[i])
-            # topk10_iids = refids[topk10.indices]
-            topk5_iids = per_pick_ref_id[topk5.indices.tolist()]
-            topk3_iids = per_pick_ref_id[topk3.indices.tolist()]
-            topk2_iids = per_pick_ref_id[topk2.indices.tolist()]
-            topk1_iids = per_pick_ref_id[topk1.indices.tolist()]
-
-            topk5_iids = topk5_iids
-            topk3_iids = topk3_iids
-            topk2_iids = topk2_iids
-            topk1_iids = topk1_iids
-
-            all_topk5_iids.append(topk5_iids)
-            all_topk3_iids.append(topk3_iids)
-            all_topk2_iids.append(topk2_iids)
-            all_topk1_iids.append(topk1_iids)
-
-
-
-        # tr_r10 = self.calculate_recall_at_k(topk10_iids, labels, ref_item_ids, k=10)
-        tr_r5 = self.calculate_recall_at_k(all_topk5_iids, labels, ref_dataloader, k=5)
-        tr_r3 = self.calculate_recall_at_k(all_topk3_iids, labels, ref_dataloader, k=3)
-        tr_r2 = self.calculate_recall_at_k(all_topk2_iids, labels, ref_dataloader, k=2)
-        tr_r1 = self.calculate_recall_at_k(all_topk1_iids, labels, ref_dataloader, k=1)
-
-        # acc_r10 = self.calculate_accuracy_at_k(topk10_iids, labels, ref_item_ids, k=10)
-        acc_r5 = self.calculate_accuracy_at_k(all_topk5_iids, labels, ref_dataloader, k=5)
-        acc_r3 = self.calculate_accuracy_at_k(all_topk3_iids, labels, ref_dataloader, k=3)
-        acc_r2 = self.calculate_accuracy_at_k(all_topk2_iids, labels, ref_dataloader, k=2)
-        acc_r1 = self.calculate_accuracy_at_k(all_topk1_iids, labels, ref_dataloader, k=1)
-
-        eval_result = {
-            "tr_r1": tr_r1 * 100.0,
-            "tr_r2": tr_r2 * 100.0,
-            "tr_r3": tr_r3 * 100.0,
-            "tr_r5": tr_r5 * 100.0,
-
-            # "tr_r10": tr_r10 * 100.0,
-
-            "acc_r1": acc_r1 * 100.0,
-            "acc_r2": acc_r2 * 100.0,
-            "acc_r3": acc_r3 * 100.0,
-            "acc_r5": acc_r5 * 100.0,
-            # "acc_r10": acc_r10 * 100.0,
-
-            "average_score": (tr_r1 + tr_r2 + tr_r3 + tr_r5 + acc_r1 + acc_r2 + acc_r3 + acc_r5) / 8.0
-        }
-
-        print('* Eval result = %s' % json.dumps(eval_result))
-        return eval_result, "average_score"
-
-        # if build_ranking:
-        #     return eval_result, "average_score", text_to_image_rank, image_to_text_rank
-        #
-        # else:
-        #     return eval_result, "average_score"
+        totals = torch.cat((hits.flatten(), torch.tensor([count])))
+        if isinstance(query_dataloader.sampler, torch.utils.data.DistributedSampler):
+            totals = _sum_counts(totals)
+        fractions = totals[:-1].double() / totals[-1]
+        names = [f"{prefix}{k}" for prefix in ("tr_r", "acc_r") for k in cutoffs]
+        metrics = dict(zip(names, (100 * fractions).tolist()))
+        metrics["average_score"] = fractions.mean().item()
+        print('* Eval result = %s' % json.dumps(metrics))
+        return metrics, "average_score"
 
     def eval_batch(self, model, pick_image=None, ref_image=None, pick_id=None, ref_id=None, padding_mask=None):
         query_images = pick_image
@@ -408,6 +145,10 @@ class ArmbenchHandler(object):
             _, ref_vision_cls = model(ref_image=ref_image, only_infer=True)
             self.ref_image_feats.append(ref_vision_cls.detach().cpu())
             self.ref_ids.append(ref_id.detach().cpu())
+
+class ArmbenchHandlerAllref(ArmbenchHandler):
+    whole_gallery = True
+
 
 class Armbench3t1Handler(ArmbenchHandler):
     def __init__(self,) -> None:
@@ -699,27 +440,46 @@ class ArmbenchPick1NearestRefHandler(ArmbenchHandler):
         }
 
 
+class _DefectMixup(Mixup):
+    def __call__(self, images, labels):
+        # timm 0.4.12 otherwise creates all soft targets on the default CUDA device.
+        paired = len(labels) - len(labels) % 2
+        targets = mixup_target(labels, self.num_classes, smoothing=self.label_smoothing,
+                               device=images.device)
+        if paired:
+            mix = {"batch": self._mix_batch, "pair": self._mix_pair, "elem": self._mix_elem}[self.mode]
+            lam = mix(images[:paired])
+            targets[:paired] = mixup_target(labels[:paired], self.num_classes, lam,
+                                            self.label_smoothing, device=images.device)
+        return images, targets
+
+
 class ImageclassificationHandler(TaskHandler):
     def __init__(self, args) -> None:
         super().__init__()
         mixup_active = args.mixup > 0 or args.cutmix > 0. or args.cutmix_minmax is not None
+        self.mixup = None
         if mixup_active:
+            self.mixup = _DefectMixup(
+                mixup_alpha=args.mixup, cutmix_alpha=args.cutmix, cutmix_minmax=args.cutmix_minmax,
+                prob=args.mixup_prob, switch_prob=args.mixup_switch_prob, mode=args.mixup_mode,
+                label_smoothing=args.label_smoothing, num_classes=3,
+            )
             # smoothing is handled with mixup label transform
             self.criterion = SoftTargetCrossEntropy()
         elif args.label_smoothing > 0.:
             self.criterion = LabelSmoothingCrossEntropy(smoothing=args.label_smoothing)
         else:
             self.criterion = torch.nn.CrossEntropyLoss()
-        self.feats = []
-        self.labels = []
-        self.metric_logger = None
 
-    def before_eval(self, metric_logger, **kwargs):
-        self.feats = []
-        self.labels = []
-        self.metric_logger = metric_logger
+    def before_eval(self, metric_logger, data_loader, **kwargs):
+        self.counts = torch.zeros(3, 3, dtype=torch.long)
+        self.remaining = _local_eval_count(data_loader)
+        self.distributed_eval = isinstance(data_loader.sampler, torch.utils.data.DistributedSampler)
 
     def train_batch(self, model, image, label):
+        if self.mixup is not None:
+            image, label = self.mixup(image, label)
         logits = model(image=image)
         return {
             "loss": self.criterion(logits, label),
@@ -727,56 +487,41 @@ class ImageclassificationHandler(TaskHandler):
 
     def eval_batch(self, model, image, label):
         logits = model(image=image)
-        batch_size = image.shape[0]
-        acc1,_ = accuracy(logits, label,topk=(1,2))
-        self.metric_logger.meters['acc1'].update(acc1.item(), n=batch_size)
-        self.feats.append(logits.detach().cpu())
-        self.labels.append(label.detach().cpu())
-        # self.metric_logger.meters['acc5'].update(acc5.item(), n=batch_size)
-
-
-    def compute_confusion_matrix(self,):
-        self.feats = torch.cat(self.feats, dim=0)
-        self.labels = torch.cat(self.labels, dim=0)
-        pred = self.feats.argmax(dim=1)
-        print(confusion_matrix(self.labels.cpu().numpy(), pred.cpu().numpy()))
-
-        # compute false positive rate
-        fpr_for_each_class = []
-        # for i in range(3):
-        #     fpr = confusion_matrix(self.labels.cpu().numpy(), pred.cpu().numpy(), labels=[i, 3])
-        #     fpr = fpr[1, 0] / (fpr[1, 0] + fpr[1, 1])
-        #     fpr_for_each_class.append(fpr)
-        classes = ['multi_pick', 'nominal', 'package_defect']
-        cls_report = classification_report(self.labels.cpu().numpy(), pred.cpu().numpy(), target_names=classes)
-        print(cls_report)
-        # print("fpr for class {}: {}".format(classes, fpr_for_each_class))
+        size = min(self.remaining, label.numel())
+        labels = label[:size].detach().cpu()
+        predictions = logits[:size].argmax(dim=1).detach().cpu()
+        self.counts += torch.bincount(3 * labels + predictions, minlength=9).view(3, 3)
+        self.remaining -= size
 
     def after_eval(self, **kwargs):
-        self.compute_confusion_matrix()
-        print('* Acc@1 {top1.global_avg:.3f}'.format(top1=self.metric_logger.acc1))
-        return {k: meter.global_avg for k, meter in self.metric_logger.meters.items()}, "acc1"
+        counts = _sum_counts(self.counts) if self.distributed_eval else self.counts
+        classes = ['multi_pick', 'nominal', 'package_defect']
+        print(counts.numpy())
+        # Each matrix entry supplies the frequency of its true/predicted class pair.
+        labels, predictions = np.indices(counts.shape)
+        print(classification_report(labels.ravel(), predictions.ravel(),
+                                    labels=range(3), target_names=classes,
+                                    sample_weight=counts.numpy().ravel(), zero_division=0))
+        acc1 = 100.0 * counts.diag().sum().item() / counts.sum().item()
+        print(f'* Acc@1 {acc1:.3f}')
+        return {"acc1": acc1}, "acc1"
 
 
 def get_handler(args):
-    if args.task == "armbench3t1":
-        return Armbench3t1Handler()
-
-    elif args.task in "armbenchpick1":
-        return ArmbenchPick1Handler()
-
-    elif args.task == "armbenchpick1to1":
-        return ArmbenchPick1t1Handler()
-    elif args.task == "armbenchpick1_clloss":
-        return ArmbenchPick1CLlossHandler()
-    elif args.task == "armbenchpick1_nearestref":
-        return ArmbenchPick1NearestRefHandler()
-    elif args.task == "defection1by1":
+    if args.task == "defection1by1":
         return ImageclassificationHandler(args)
-    else:
-        raise NotImplementedError("Sorry, %s is not support." % args.task)
-
-
+    retrieval_handlers = {
+        "armbench3t1": Armbench3t1Handler,
+        "armbenchpick1": ArmbenchPick1Handler,
+        "armbenchpick1to1": ArmbenchPick1t1Handler,
+        "armbenchpick1_clloss": ArmbenchPick1CLlossHandler,
+        "armbenchpick1_nearestref": ArmbenchPick1NearestRefHandler,
+    }
+    if args.task not in retrieval_handlers:
+        raise NotImplementedError(f"Unsupported ARMBench task: {args.task}")
+    handler = retrieval_handlers[args.task]()
+    handler.whole_gallery = getattr(args, "gallery", "basket") == "all"
+    return handler
 
 
 def train_one_epoch(
@@ -801,8 +546,11 @@ def train_one_epoch(
     else:
         optimizer.zero_grad()
 
+    num_batches = len(data_loader)
     for data_iter_step, data in enumerate(metric_logger.log_every(data_loader, print_freq, header)):
         step = data_iter_step // update_freq
+        window_size = min(update_freq, num_batches - step * update_freq)
+        update_grad = (data_iter_step + 1) % update_freq == 0 or data_iter_step + 1 == num_batches
         global_step = start_steps + step  # global training iteration
         # Update LR & WD for the first acc
         if lr_schedule_values is not None and data_iter_step % update_freq == 0:
@@ -855,17 +603,18 @@ def train_one_epoch(
         else:
             # this attribute is added by timm on one optimizer (adahessian)
             is_second_order = hasattr(optimizer, 'is_second_order') and optimizer.is_second_order
-            loss /= update_freq
+            loss /= window_size
             grad_norm = loss_scaler(loss, optimizer, clip_grad=max_norm,
                                     parameters=model.parameters(), create_graph=is_second_order,
-                                    update_grad=(data_iter_step + 1) % update_freq == 0)
-            if (data_iter_step + 1) % update_freq == 0:
+                                    update_grad=update_grad)
+            if update_grad:
                 optimizer.zero_grad()
                 if model_ema is not None:
                     model_ema.update(model)
-            loss_scale_value = loss_scaler.state_dict()["scale"]
+            loss_scale_value = loss_scaler.state_dict().get("scale", 1.0)
 
-        torch.cuda.synchronize()
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
 
         metric_logger.update(loss=loss_value)
         metric_logger.update(loss_scale=loss_scale_value)

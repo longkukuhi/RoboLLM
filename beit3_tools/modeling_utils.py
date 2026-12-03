@@ -27,7 +27,7 @@ def _get_base_config(
         layernorm_embedding=False, normalize_output=True, no_output_layer=True, 
         drop_path_rate=drop_path_rate, encoder_embed_dim=768, encoder_attention_heads=12, 
         encoder_ffn_embed_dim=int(768 * mlp_ratio), encoder_layers=12, 
-        checkpoint_activations=checkpoint_activations, temp=kwargs['temp'], cl_loss=kwargs['cl_loss'],
+        checkpoint_activations=checkpoint_activations, temp=kwargs.get('temp', 0.5), cl_loss=kwargs.get('cl_loss', 'SimCLR'),
     )
 
 

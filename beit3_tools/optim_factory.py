@@ -97,7 +97,7 @@ def get_parameter_groups(model, weight_decay=1e-5, skip_list=(), get_num_layer=N
 def create_optimizer(args, model, get_num_layer=None, get_layer_scale=None, filter_bias_and_bn=True, skip_list=None):
     opt_lower = args.opt.lower()
     weight_decay = args.weight_decay
-    if weight_decay and filter_bias_and_bn:
+    if filter_bias_and_bn:
         skip = {}
         if skip_list is not None:
             skip = skip_list
@@ -106,7 +106,7 @@ def create_optimizer(args, model, get_num_layer=None, get_layer_scale=None, filt
         parameters = get_parameter_groups(model, weight_decay, skip, get_num_layer, get_layer_scale)
         weight_decay = 0.
     else:
-        parameters = model.parameters()
+        parameters = [{"params": model.parameters(), "lr_scale": 1.0}]
 
     opt_args = dict(lr=args.lr, weight_decay=weight_decay)
     if hasattr(args, 'opt_eps') and args.opt_eps is not None:

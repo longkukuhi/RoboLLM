@@ -1,5 +1,6 @@
 import argparse
 import datetime
+import random
 import numpy as np
 import time
 import torch
@@ -9,11 +10,11 @@ import os
 
 from pathlib import Path
 
-from timm.data.mixup import Mixup
 from timm.models import create_model
 from timm.utils import ModelEma
 
 from armbench.defection_datasets import create_armbench_dataset
+from armbench.armbench_datasets import evaluation_split
 from beit3_tools.optim_factory import create_optimizer, get_parameter_groups, \
     LayerDecayValueAssigner, get_is_head_flag_for_vit
 
@@ -21,8 +22,6 @@ from armbench.engine import train_one_epoch, get_handler, defection_evalate
 import armbench.modeling
 from beit3_tools.utils import NativeScalerWithGradNormCount as NativeScaler
 from beit3_tools import utils
-import wandb
-import datasets
 
 import warnings
 
@@ -30,10 +29,10 @@ warnings.filterwarnings("ignore")
 
 
 def get_args():
-    parser = argparse.ArgumentParser('BEiT fine-tuning and evaluation script for image classification', add_help=False)
+    parser = argparse.ArgumentParser('BEiT fine-tuning and evaluation script for image classification', add_help=True)
 
     # Model parameters
-    parser.add_argument('--model', default='beit_base_patch16_224', type=str, metavar='MODEL',
+    parser.add_argument('--model', default='beit3_base_patch16_224', type=str, metavar='MODEL',
                         help='Name of model to train')
     parser.add_argument('--task', type=str, required=True,
                         choices=['defection1by1'],
@@ -216,6 +215,8 @@ def get_args():
                         choices=['SupCon', 'SimCLR'], help='choose method')
 
     # eval_freq
+    parser.add_argument('--validation_split', choices=['auto', 'val', 'test'], default='auto',
+                        help='Auto selects validation data when available. Explicit test reproduces historical checkpoint selection.')
     parser.add_argument('--eval_freq', type=int, default=1,
                         help='evaluation frequency')
 
@@ -246,12 +247,9 @@ def main(args, ds_init):
     seed = args.seed + utils.get_rank()
     torch.manual_seed(seed)
     np.random.seed(seed)
-    # random.seed(seed)
+    random.seed(seed)
 
     cudnn.benchmark = True
-
-    # datasets.config.IN_MEMORY_MAX_SIZE = 16000000000
-    print('Set dataset loading memory size to:', datasets.config.IN_MEMORY_MAX_SIZE)
 
     if utils.get_rank() == 0 and args.log_dir is not None:
         os.makedirs(args.log_dir, exist_ok=True)
@@ -259,8 +257,6 @@ def main(args, ds_init):
     else:
         log_writer = None
 
-    data_loader_train = create_armbench_dataset(args, split="train")
-    data_loader_val = create_armbench_dataset(args, split="test")
 
     #  set output dir
     if args.eval:
@@ -268,6 +264,11 @@ def main(args, ds_init):
     else:
         exp_tag = f"{args.model}_{args.epochs}epochs_{args.seed}seed_{args.task}_tasks_{args.finetune.split('/')[-1]}/"
 
+    eval_split = evaluation_split(args)
+    if not args.eval and eval_split != 'test':
+        exp_tag = exp_tag.rstrip('/') + ('_val/' if eval_split else '_train_only/')
+    if eval_split is not None:
+        data_loader_val = create_armbench_dataset(args, split=eval_split)
     args.output_dir = os.path.join(args.output_dir, exp_tag)
 
     if utils.is_main_process():
@@ -283,6 +284,7 @@ def main(args, ds_init):
 
     # initial wandb
     if utils.is_main_process() and args.enable_wandb:
+        import wandb
         wandb_config = {
             'lr': args.lr,
             'min_lr': args.min_lr,
@@ -316,6 +318,18 @@ def main(args, ds_init):
     # if args.task in ['armbenchpick1_nearestref']:
     #     model._copy_weights()
 
+    task_handler = get_handler(args)
+    if args.eval:
+        utils.auto_load_model(args, model, model, None, None)
+        stats, key = defection_evalate(data_loader_val, model, device, task_handler)
+        if utils.is_main_process():
+            filename = f"{args.task}_{args.num_max_bpe_tokens}tokens_{os.path.basename(args.finetune)}_test_results.json"
+            with open(os.path.join(args.output_dir, filename), "a", encoding="utf-8") as writer:
+                writer.write(json.dumps(stats) + "\n")
+            print(f"Accuracy on {len(data_loader_val.dataset)} test images: {stats[key]:.3f}%")
+        return
+
+    data_loader_train = create_armbench_dataset(args, split="train")
     model_ema = None
     if args.model_ema:
         # Important to create EMA model after cuda(), DP wrapper, and AMP but before SyncBN and DDP wrapper
@@ -333,7 +347,9 @@ def main(args, ds_init):
     print('number of params:', n_parameters)
 
     total_batch_size = args.batch_size * args.update_freq * utils.get_world_size()
-    num_training_steps_per_epoch = len(data_loader_train.dataset) // total_batch_size
+    num_training_steps_per_epoch = (len(data_loader_train) + args.update_freq - 1) // args.update_freq
+    if num_training_steps_per_epoch < 1:
+        raise ValueError("Too few training samples for batch_size and update_freq")
     print("LR = %.8f" % args.lr)
     print("Batch size = %d" % total_batch_size)
     print("Update frequent = %d" % args.update_freq)
@@ -390,36 +406,12 @@ def main(args, ds_init):
         args=args, model=model, model_without_ddp=model_without_ddp,
         optimizer=optimizer, loss_scaler=loss_scaler, model_ema=model_ema)
 
-    task_handler = get_handler(args)
-
-    # mixup for imagenet
     mixup_fn = None
-
-
-
-    if args.eval:
-        # if args.task in ["armbench3t1", ]:
-        test_stats, task_key = defection_evalate(data_loader_val,
-                                                 model=model,
-                                                 device=device, handler=task_handler, )
-
-        json_file = f"{args.output_dir}/{args.task}_{args.num_max_bpe_tokens}tokens_{args.finetune.split('/')[-1]}_test_results.json"
-
-        with open(json_file, mode="a+", encoding="utf-8") as writer:
-            writer.write(json.dumps(test_stats, indent=None))
-            writer.write('\n')
-        print("Write results to %s" % json_file)
-
-        print(
-            f"Accuracy of the network on the {len(data_loader_val.dataset)} test images: {test_stats[task_key]:.3f}%")
-
-
-        exit(0)
 
     print(f"Start training for {args.epochs} epochs")
     start_time = time.time()
 
-    max_accuracy = 0.0
+    max_accuracy = float("-inf")
     for epoch in range(args.start_epoch, args.epochs):
         if args.distributed:
             data_loader_train.sampler.set_epoch(epoch)
@@ -436,15 +428,16 @@ def main(args, ds_init):
                     args=args, model=model, model_without_ddp=model_without_ddp, optimizer=optimizer,
                     loss_scaler=loss_scaler, epoch=epoch, model_ema=model_ema)
 
-        # evaluate on the test set
-        if args.eval_freq > 0 and (epoch + 1) % args.eval_freq == 0:
+        log_stats = {f'train_{k}': v for k, v in train_stats.items()}
+        log_stats.update(epoch=epoch, n_parameters=n_parameters)
+        if eval_split is not None and (epoch + 1) % args.eval_freq == 0:
             if args.task in ["defection1by1"]:
                 test_stats, task_key = defection_evalate(data_loader_val,
                                                 model=model,
                                                 device=device, handler=task_handler,)
 
                 print(
-                    f"Performance of the network on the {len(data_loader_val.dataset)} val images: {test_stats[task_key]:.1f}%")
+                    f"Performance of the network on the {len(data_loader_val.dataset)} {eval_split} images: {test_stats[task_key]:.1f}%")
             if max_accuracy < test_stats[task_key]:
                 max_accuracy = test_stats[task_key]
                 if args.output_dir and args.save_ckpt:
@@ -456,23 +449,19 @@ def main(args, ds_init):
                 if log_writer is not None:
                     log_writer.update(acc=test_stats[task_key], head="perf", step=epoch)
 
-            log_stats = {**{f'train_{k}': v for k, v in train_stats.items()},
-                         **{f'test_{k}': v for k, v in test_stats.items()},
-                         'epoch': epoch,
-                         'n_parameters': n_parameters}
+            log_stats.update({f'{eval_split}_{k}': v for k, v in test_stats.items()})
 
+        if utils.is_main_process() and args.enable_wandb:
+            wandb.log(log_stats)
 
-            if utils.is_main_process() and args.enable_wandb:
-                wandb.log(log_stats)
+        if args.output_dir and utils.is_main_process():
+            if log_writer is not None:
+                log_writer.flush()
 
-            if args.output_dir and utils.is_main_process():
-                if log_writer is not None:
-                    log_writer.flush()
-
-                result_file_path = os.path.join(args.output_dir,
-                                                f"{args.task}_{args.num_max_bpe_tokens}tokens_{args.finetune.split('/')[-1]}_test_results.txt")
-                with open(result_file_path, mode="a+", encoding="utf-8") as f:
-                    f.write(json.dumps(log_stats) + "\n")
+            result_file_path = os.path.join(args.output_dir,
+                                            f"{args.task}_{args.num_max_bpe_tokens}tokens_{args.finetune.split('/')[-1]}_{eval_split or 'train'}_results.txt")
+            with open(result_file_path, mode="a+", encoding="utf-8") as f:
+                f.write(json.dumps(log_stats) + "\n")
 
     total_time = time.time() - start_time
     total_time_str = str(datetime.timedelta(seconds=int(total_time)))

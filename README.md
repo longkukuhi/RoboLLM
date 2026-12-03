@@ -10,6 +10,8 @@ I completed my PhD at the University of Glasgow and have since left the universi
 
 ## Choose a task and checkpoint
 
+The four fine-tuned checkpoint links and the two preprocessed split-file links on Glasgow SharePoint returned HTTP 404 when accessed without signing in. For questions about these files, email [Zijun Long](#contact) and specify the checkpoint or split you need.
+
 | Task | Input | Fine-tuned weights |
 | --- | --- | --- |
 | Object identification | Pick images, product references and split JSON files | [Base, whole gallery](https://gla-my.sharepoint.com/:u:/g/personal/z_long_2_research_gla_ac_uk/EdMk_of-cipEhngncnskodYBQTTmQ2q_eiENc5rx95q1tA?e=jOzm12) · [Base, within basket](https://gla-my.sharepoint.com/:u:/g/personal/z_long_2_research_gla_ac_uk/EZMjZt--T4JLv6LJtAJKYZABFDWj2oOyzxLqDe-y2rS_VQ?e=EX1CeV) |
@@ -19,13 +21,11 @@ The authors released these fine-tuned checkpoints in February 2024. To start fro
 
 ## Prepare the environment and data
 
-Use a CUDA PyTorch environment compatible with the original PyTorch 1.8.1/CUDA 11.1 release. The utilities import `torch._six`. Install the project dependencies from the repository root:
+Use a CUDA PyTorch environment compatible with the original PyTorch 1.8.1/CUDA 11.1 release. Install the project dependencies from the repository root:
 
 ```bash
 python -m pip install -r requirements.txt
 ```
-
-The model module imports `SupConLoss` from `CL_tools.losses` when either task starts. This package is missing from the source tree and dependency list. Supply the matching module on the Python import path before running the examples below.
 
 For identification, extract the [preprocessed split files](https://gla-my.sharepoint.com/:u:/g/personal/z_long_2_research_gla_ac_uk/EdUm-c9sJwpPp4Ir-ve7xjoBVBdGtXuyy4S3nz9RJHbFkA?e=3mL2U0) into the ARMBench data directory. Add the [3-to-1 split files](https://gla-my.sharepoint.com/:u:/g/personal/z_long_2_research_gla_ac_uk/EUnQKxyYDPRMjJDl8Lq4u5UB4CNqF_4HYIe8q9yPpBa_Qg?e=PbM1nl) for experiments combining pre-pick and post-pick views. The pick-only loader reads `all_<split>_data.json` and `all_labels.json`. Defect detection reads `<split>_data.npy` records containing `image`, `box` and `label`. Keep their referenced images under the data root. See the [identification loader](armbench/armbench_datasets.py) and [defect loader](armbench/defection_datasets.py).
 
@@ -50,7 +50,7 @@ python -m armbench.defection_id --model beit3_base_patch16_224 --input_size 224 
   --warmup_epochs 3 --drop_path 0.2 --weight_decay 0.05 --save_ckpt_freq 1
 ```
 
-Use `armbench3t1` for multi-view identification. For evaluation, pass `--eval` and set `--finetune` to the fine-tuned checkpoint for the chosen task and model size.
+Identification evaluates against each pick’s basket by default. To evaluate against the whole gallery, pass `--gallery all` and supply `all_test_ref_img_paths.json` in the data root. The file maps product IDs to lists of filenames under `Reference_Images/<product ID>/`. Use `armbench3t1` for multi-view identification. During training, a separate validation split selects the best checkpoint when its indexes are available. With training and test data alone, the examples save regular checkpoints and leave the test set for final evaluation. Use `--validation_split test` to reproduce the original test-based selection protocol, or `--eval_freq 0` to skip training-time evaluation. For test evaluation, pass `--eval` and set `--finetune` to the fine-tuned checkpoint for the chosen task and model size.
 
 ## Citation
 ```bibtex
