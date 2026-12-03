@@ -10,12 +10,10 @@ I completed my PhD at the University of Glasgow and have since left the universi
 
 ## Choose a task and checkpoint
 
-The four fine-tuned checkpoint links and the two preprocessed split-file links on Glasgow SharePoint returned HTTP 404 when accessed without signing in. For questions about these files, email [Zijun Long](#contact) and specify the checkpoint or split you need.
-
 | Task | Input | Fine-tuned weights |
 | --- | --- | --- |
-| Object identification | Pick images, product references and split JSON files | [Base, whole gallery](https://gla-my.sharepoint.com/:u:/g/personal/z_long_2_research_gla_ac_uk/EdMk_of-cipEhngncnskodYBQTTmQ2q_eiENc5rx95q1tA?e=jOzm12) · [Base, within basket](https://gla-my.sharepoint.com/:u:/g/personal/z_long_2_research_gla_ac_uk/EZMjZt--T4JLv6LJtAJKYZABFDWj2oOyzxLqDe-y2rS_VQ?e=EX1CeV) |
-| Defect detection | Images, bounding boxes and labels in the split arrays | [Base](https://gla-my.sharepoint.com/:u:/g/personal/z_long_2_research_gla_ac_uk/EWkqfuv_35FPlRlL9ztEKTYB9kmjsdncDHo9DwLrUkoOiQ?e=w8I70c) · [Large](https://gla-my.sharepoint.com/:u:/g/personal/z_long_2_research_gla_ac_uk/ESQKOIKn2RhHhT39_aufJRwB5osYBvHhYshGICHPlu7r_A?e=ksQDa1) |
+| Object identification | Pick images, product references and split JSON files | [Base, whole gallery](https://drive.google.com/file/d/1LoWcNV0Qu4jPEs650Ae2Bs8Ss3mFXs0u/view?usp=drive_web) · [Base, within basket](https://drive.google.com/file/d/1vNsvACmKT4rn5HJSc5LHppb5rfaggwqy/view?usp=drive_web) |
+| Defect detection | Images, bounding boxes and labels in the split arrays | [Base](https://drive.google.com/file/d/1ITsG0zN9NsYug_ECWtO5wQGDwH6Ijemy/view?usp=drive_web) · [Large](https://drive.google.com/file/d/1B7tR1r1G060wbycRlbrTcWn0vFqUEny-/view?usp=drive_web) |
 
 The authors released these fine-tuned checkpoints in February 2024. To start from an upstream encoder, choose [BEiT-3 Base](https://conversationhub.blob.core.windows.net/beit-share-public/beit3/pretraining/beit3_base_patch16_224.pth?sv=2021-10-04&st=2023-06-08T11%3A16%3A02Z&se=2033-06-09T11%3A16%3A00Z&sr=c&sp=r&sig=N4pfCVmSeq4L4tS8QbrFVsX6f6q844eft8xSuXdxU48%3D) (12 layers, hidden size 768) or [BEiT-3 Large](https://conversationhub.blob.core.windows.net/beit-share-public/beit3/pretraining/beit3_large_patch16_224.pth?sv=2021-10-04&st=2023-06-08T11%3A16%3A02Z&se=2033-06-09T11%3A16%3A00Z&sr=c&sp=r&sig=N4pfCVmSeq4L4tS8QbrFVsX6f6q844eft8xSuXdxU48%3D) (24 layers, hidden size 1024). The examples below use Base. The repository includes the [SentencePiece tokenizer](beit3.spm). An [upstream copy](https://conversationhub.blob.core.windows.net/beit-share-public/beit3/sentencepiece/beit3.spm) is also available.
 
@@ -27,7 +25,7 @@ Use a CUDA PyTorch environment compatible with the original PyTorch 1.8.1/CUDA 1
 python -m pip install -r requirements.txt
 ```
 
-For identification, extract the [preprocessed split files](https://gla-my.sharepoint.com/:u:/g/personal/z_long_2_research_gla_ac_uk/EdUm-c9sJwpPp4Ir-ve7xjoBVBdGtXuyy4S3nz9RJHbFkA?e=3mL2U0) into the ARMBench data directory. Add the [3-to-1 split files](https://gla-my.sharepoint.com/:u:/g/personal/z_long_2_research_gla_ac_uk/EUnQKxyYDPRMjJDl8Lq4u5UB4CNqF_4HYIe8q9yPpBa_Qg?e=PbM1nl) for experiments combining pre-pick and post-pick views. The pick-only loader reads `all_<split>_data.json` and `all_labels.json`. Defect detection reads `<split>_data.npy` records containing `image`, `box` and `label`. Keep their referenced images under the data root. See the [identification loader](armbench/armbench_datasets.py) and [defect loader](armbench/defection_datasets.py).
+For identification, extract the [preprocessed split files](https://drive.google.com/file/d/1VKfkmR5xIR9VfXaA5jmn2GamJrLYFSSn/view?usp=drive_web) into the ARMBench data directory. Add the [3-to-1 split files](https://drive.google.com/file/d/11I9h2IF2hydFPeg_fL95PApL8rCqAuj_/view?usp=drive_web) for experiments combining pre-pick and post-pick views. The pick-only loader reads `all_<split>_data.json` and `all_labels.json`. Defect detection reads `<split>_data.npy` records containing `image`, `box` and `label`. Keep their referenced images under the data root. See the [identification loader](armbench/armbench_datasets.py) and [defect loader](armbench/defection_datasets.py).
 
 ## Run a task
 
