@@ -43,7 +43,8 @@ class ArmbenchDefectionDataset(Beit3baseDataset):
 
     def _get_image_text_example(self, index, data):
         if self.args.task in ['defection1by1']:
-            img_path = self.items[index]['image']
+            # The original ICRA split files store relative Windows paths.
+            img_path = self.items[index]['image'].replace('\\', '/')
             box = self.items[index]['box']
             if not img_path.endswith('.jpg'):
                 img_path = img_path + '.jpg'
