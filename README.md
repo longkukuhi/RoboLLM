@@ -27,6 +27,8 @@ python -m pip install -r requirements.txt
 
 For object identification, download the [corrected pick-only split files](https://drive.google.com/file/d/1VKfkmR5xIR9VfXaA5jmn2GamJrLYFSSn/view?usp=drive_web) and extract them into the ARMBench data root alongside `Picks/` and `Reference_Images/`. For multi-view experiments, also extract the [3-to-1 split files](https://drive.google.com/file/d/11I9h2IF2hydFPeg_fL95PApL8rCqAuj_/view?usp=drive_web).
 
+Hugging Face mirrors both archives and provides a Python example for looking up a test pick. [Identification splits](https://huggingface.co/datasets/longkuku/ARMBench-RoboLLM-RoboEye)
+
 | Identification protocol | Training picks | Test picks | Test index |
 | --- | ---: | ---: | --- |
 | Pick image only | 185,493 | 50,000 | `all_test_data.json` |
@@ -38,6 +40,8 @@ The ZIP also includes the original whole-gallery index, `all_test_ref_img_paths.
 
 ### Prepare the defect detection splits
 
+The verified portable archive contains `train_data.npy` and `test_data.npy` and loads with `allow_pickle=False`. The original archive also includes the polygon annotations. Both preserve the same image order, crop boxes and class labels. Extract one of the two archives. [Portable split download](https://huggingface.co/datasets/longkuku/ARMBench-RoboLLM-RoboEye/resolve/main/defect/RoboLLM-defect-splits.zip) · [Original split download](https://huggingface.co/datasets/longkuku/ARMBench-RoboLLM-RoboEye/resolve/main/defect/defection_data.zip) · [SHA-256 checksums](https://huggingface.co/datasets/longkuku/ARMBench-RoboLLM-RoboEye/blob/main/checksums.json)
+
 Download Amazon's [ARMBench image defect data](https://www.armbench.com/defects.html). Put the two RoboLLM defect split files into the directory that contains `data/`, and pass that directory as `--data_path`. For example, with `DATA=/path/to/armbench-defects-image` you should have
 
 ```text
@@ -47,9 +51,19 @@ $DATA/
   data/<pick_id>/<image_id>.jpg
 ```
 
-The release contains 26,496 training image records and 15,400 test image records from the ICRA 2024 experiment. Each row has an `image` path relative to `$DATA`, a `box` in pixels `(left, top, right, bottom)`, and a `label` (`0` multi-pick, `1` nominal, `2` package-defect). An all-zero box uses the full image. You can inspect a row with `np.load("test_data.npy", allow_pickle=False)[0]`. [Defect loader](armbench/defection_datasets.py)
+The ICRA 2024 experiment used 26,496 training image records and 15,400 test image records. The loader reads three fields from each row. `image` is a JPEG path relative to `$DATA`, `box` holds pixel coordinates `(left, top, right, bottom)`, and `label` is `0` for multi-pick, `1` for nominal or `2` for package-defect. An all-zero box uses the full image. [Defect loader](armbench/defection_datasets.py)
 
-The portable ZIP preserves every original image, box, label and row position. Its SHA-256 is `d6f85dbc73d91f5737b59ee4d48de2083971a954a4f5b357dc47ef5c52c1ea96`. The original `defection_data.zip` also preserves polygon metadata and Windows-style paths. Image data and annotations are from Amazon ARMBench under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+For a portable NumPy split, the structured dtype below matches the verified arrays. Replace the example with real records and save the training and test arrays separately. Use a wider string field if your own relative paths exceed 54 characters.
+
+```python
+import numpy as np
+
+dtype = [("image", "U54"), ("box", "<i4", (4,)), ("label", "<i8")]
+rows = np.array([("data/example_pick/example_image.jpg", (0, 0, 0, 0), 1)], dtype=dtype)
+np.save("train_data.npy", rows, allow_pickle=False)
+```
+
+The original archive also records polygon metadata and uses Windows-style relative paths. The loader accepts both path formats. Image data and annotations are from Amazon ARMBench. [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
 
 ## Run a task
 
