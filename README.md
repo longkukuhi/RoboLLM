@@ -10,6 +10,8 @@ I completed my PhD at the University of Glasgow and have since left the universi
 
 ## Choose a task and checkpoint
 
+All four fine-tuned checkpoints are also available together on Hugging Face. The model card lists the filename for each task. [RoboLLM weights and checksums](https://huggingface.co/longkuku/RoboLLM)
+
 | Task | Input | Fine-tuned weights |
 | --- | --- | --- |
 | Object identification | Pick images, product references and split JSON files | [Base, whole gallery](https://drive.google.com/file/d/1LoWcNV0Qu4jPEs650Ae2Bs8Ss3mFXs0u/view?usp=drive_web) · [Base, within basket](https://drive.google.com/file/d/1vNsvACmKT4rn5HJSc5LHppb5rfaggwqy/view?usp=drive_web) |
