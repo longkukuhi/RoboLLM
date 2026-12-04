@@ -38,7 +38,7 @@ The ZIP also includes the original whole-gallery index, `all_test_ref_img_paths.
 
 ### Prepare the defect detection splits
 
-Download the [RoboLLM defect splits](https://github.com/longkukuhi/RoboLLM/releases/download/defect-splits-v1/RoboLLM-defect-splits.zip) and Amazon's [ARMBench image defect data](https://www.armbench.com/defects.html). Extract the split ZIP into the directory that contains `data/`, and pass that directory as `--data_path`. For example, with `DATA=/path/to/armbench-defects-image` you should have
+Download Amazon's [ARMBench image defect data](https://www.armbench.com/defects.html). Put the two RoboLLM defect split files into the directory that contains `data/`, and pass that directory as `--data_path`. For example, with `DATA=/path/to/armbench-defects-image` you should have
 
 ```text
 $DATA/
@@ -49,7 +49,7 @@ $DATA/
 
 The release contains 26,496 training image records and 15,400 test image records from the ICRA 2024 experiment. Each row has an `image` path relative to `$DATA`, a `box` in pixels `(left, top, right, bottom)`, and a `label` (`0` multi-pick, `1` nominal, `2` package-defect). An all-zero box uses the full image. You can inspect a row with `np.load("test_data.npy", allow_pickle=False)[0]`. [Defect loader](armbench/defection_datasets.py)
 
-The portable ZIP preserves every original image, box, label and row position. Its SHA-256 is `d6f85dbc73d91f5737b59ee4d48de2083971a954a4f5b357dc47ef5c52c1ea96`. The [same release](https://github.com/longkukuhi/RoboLLM/releases/tag/defect-splits-v1) also includes the original `defection_data.zip` with its polygon metadata and Windows-style paths. Image data and annotations are from Amazon ARMBench under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+The portable ZIP preserves every original image, box, label and row position. Its SHA-256 is `d6f85dbc73d91f5737b59ee4d48de2083971a954a4f5b357dc47ef5c52c1ea96`. The original `defection_data.zip` also preserves polygon metadata and Windows-style paths. Image data and annotations are from Amazon ARMBench under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
 ## Run a task
 
