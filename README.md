@@ -2,6 +2,8 @@
 
 RoboLLM uses BEiT-3 for two ARMBench tasks: identifying a picked object by retrieving reference images and detecting defects in images of objects. The paper was accepted at ICRA 2024. [Paper](https://arxiv.org/abs/2310.10221) · [PDF](https://arxiv.org/pdf/2310.10221).
 
+**Hugging Face downloads** · [Model weights](https://huggingface.co/longkuku/RoboLLM/tree/main) · [Identification splits](https://huggingface.co/datasets/longkuku/ARMBench-RoboLLM-RoboEye/tree/main/identification) · [Defect splits](https://huggingface.co/datasets/longkuku/ARMBench-RoboLLM-RoboEye/tree/main/defect)
+
 ## Contact
 
 I completed my PhD at the University of Glasgow and have since left the university. I no longer receive email at the Glasgow address listed for me in the paper. If you have questions about this work, please email me at <longkukuhi@gmail.com>.
@@ -12,10 +14,10 @@ I completed my PhD at the University of Glasgow and have since left the universi
 
 All four fine-tuned checkpoints are also available together on Hugging Face. The model card lists the filename for each task. [RoboLLM weights and checksums](https://huggingface.co/longkuku/RoboLLM)
 
-| Task | Input | Fine-tuned weights |
-| --- | --- | --- |
-| Object identification | Pick images, product references and split JSON files | [Base, whole gallery](https://drive.google.com/file/d/1LoWcNV0Qu4jPEs650Ae2Bs8Ss3mFXs0u/view?usp=drive_web) · [Base, within basket](https://drive.google.com/file/d/1vNsvACmKT4rn5HJSc5LHppb5rfaggwqy/view?usp=drive_web) |
-| Defect detection | Images, bounding boxes and labels in the split arrays | [Base](https://drive.google.com/file/d/1ITsG0zN9NsYug_ECWtO5wQGDwH6Ijemy/view?usp=drive_web) · [Large](https://drive.google.com/file/d/1B7tR1r1G060wbycRlbrTcWn0vFqUEny-/view?usp=drive_web) |
+| Task | Input | Hugging Face weights | Google Drive weights |
+| --- | --- | --- | --- |
+| Object identification | Pick images, product references and split JSON files | [Base, whole gallery](https://huggingface.co/longkuku/RoboLLM/resolve/main/RoboLLM_base_id_whole.pth) · [Base, within basket](https://huggingface.co/longkuku/RoboLLM/resolve/main/RoboLLM_base_id_basket.pth) | [Base, whole gallery](https://drive.google.com/file/d/1LoWcNV0Qu4jPEs650Ae2Bs8Ss3mFXs0u/view?usp=drive_web) · [Base, within basket](https://drive.google.com/file/d/1vNsvACmKT4rn5HJSc5LHppb5rfaggwqy/view?usp=drive_web) |
+| Defect detection | Images, bounding boxes and labels in the split arrays | [Base](https://huggingface.co/longkuku/RoboLLM/resolve/main/defection_base.pth) · [Large](https://huggingface.co/longkuku/RoboLLM/resolve/main/defection_large.pth) | [Base](https://drive.google.com/file/d/1ITsG0zN9NsYug_ECWtO5wQGDwH6Ijemy/view?usp=drive_web) · [Large](https://drive.google.com/file/d/1B7tR1r1G060wbycRlbrTcWn0vFqUEny-/view?usp=drive_web) |
 
 The authors released these fine-tuned checkpoints in February 2024. To start from an upstream encoder, choose [BEiT-3 Base](https://conversationhub.blob.core.windows.net/beit-share-public/beit3/pretraining/beit3_base_patch16_224.pth?sv=2021-10-04&st=2023-06-08T11%3A16%3A02Z&se=2033-06-09T11%3A16%3A00Z&sr=c&sp=r&sig=N4pfCVmSeq4L4tS8QbrFVsX6f6q844eft8xSuXdxU48%3D) (12 layers, hidden size 768) or [BEiT-3 Large](https://conversationhub.blob.core.windows.net/beit-share-public/beit3/pretraining/beit3_large_patch16_224.pth?sv=2021-10-04&st=2023-06-08T11%3A16%3A02Z&se=2033-06-09T11%3A16%3A00Z&sr=c&sp=r&sig=N4pfCVmSeq4L4tS8QbrFVsX6f6q844eft8xSuXdxU48%3D) (24 layers, hidden size 1024). The examples below use Base. The repository includes the [SentencePiece tokenizer](beit3.spm). An [upstream copy](https://conversationhub.blob.core.windows.net/beit-share-public/beit3/sentencepiece/beit3.spm) is also available.
 
@@ -31,10 +33,10 @@ For object identification, download the [corrected pick-only split files](https:
 
 Hugging Face mirrors both archives and provides a Python example for looking up a test pick. [Identification splits](https://huggingface.co/datasets/longkuku/ARMBench-RoboLLM-RoboEye)
 
-| Identification protocol | Training picks | Test picks | Test index |
+| Identification split (Hugging Face download) | Training picks | Test picks | Test index |
 | --- | ---: | ---: | --- |
-| Pick image only | 185,493 | 50,000 | `all_test_data.json` |
-| Three views per pick | 158,678 | 43,548 | `test_data_3t1.json` |
+| [Pick image only](https://huggingface.co/datasets/longkuku/ARMBench-RoboLLM-RoboEye/resolve/main/identification/ID_json_files.zip) | 185,493 | 50,000 | `all_test_data.json` |
+| [Three views per pick](https://huggingface.co/datasets/longkuku/ARMBench-RoboLLM-RoboEye/resolve/main/identification/ID_json_3t1.zip) | 158,678 | 43,548 | `test_data_3t1.json` |
 
 **Split correction (December 2026).** The previous `ID_json_files.zip` contained only the 6,452 test picks and 26,815 training picks outside the three-view subset. If you downloaded it previously, extract the corrected ZIP over the old indexes. The pick-only test index now matches all 50,000 IDs in the official ARMBench `testset`, in the same order. The training index includes the 185,493 official training picks with a positive reference image. Two additional official training picks have no positive reference images. Each pick keeps its original label and within-basket candidates. The corrected ZIP has SHA-256 `97b6bc7c4f257dc25c599b293fc00e89fbf582b7c2bffc5af7a194a96e437cb3`.
 
